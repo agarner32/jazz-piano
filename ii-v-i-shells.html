@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Jazz piano practice player</title>
-<meta name="claude:search" content="A play-along practice player for a jazz piano exercise: two-note left-hand shells under a melody on ii-V-I progressions in four keys. Notation with a moving highlight sits under a keyboard that lights up blue for left hand and orange for right. A person plays, slows down, loops bars and turns either hand off.">
+<meta name="claude:search" content="A play-along practice player for a jazz piano exercise: two-note left-hand shells under a melody on ii-V-I progressions in four keys. Notation with a moving highlight sits under a keyboard that lights up blue for left hand and orange for right. A person plays, slows down, loops bars turns either hand off, and can add a count-off and a click.">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 :root{color-scheme:light;--blue:#143c8c;--lh:#2f7df6;--rh:#f47b20;--ink:#10192e;--line:#c9d1e0}
@@ -31,6 +31,7 @@ h1{font-size:24px;line-height:1.1;margin:0 0 12px;font-weight:700}
 #lh[aria-pressed=true]{background:#1f62cc;border-color:#1f62cc}#rh[aria-pressed=true]{background:#b8500a;border-color:#b8500a}#loop[aria-pressed=true]{background:var(--ink)}
 .tog[aria-pressed=false]{color:#566079}
 label{display:flex;gap:6px;align-items:center}
+.two{padding-top:10px}#vol{width:120px;height:44px;accent-color:var(--blue)}
 .pos{display:flex;gap:12px;align-items:center;padding-top:10px}
 #seek{flex:1;height:44px;accent-color:var(--blue)}#where{width:112px;font-variant-numeric:tabular-nums}
 #msg{min-height:22px;font-size:14px;color:#566079;margin:0}
@@ -42,6 +43,9 @@ label{display:flex;gap:6px;align-items:center}
 <button class="tog" id="loop" aria-pressed="false">Loop off</button>
 <label for="from">Bars <select id="from" aria-label="Loop from bar"></select></label><label for="to">to <select id="to" aria-label="Loop to bar"></select></label>
 </div>
+<div class="ctl two"><label for="count">Count-off <select id="count"><option value="off">Off</option><option value="once">At the start</option><option value="each">Before every repeat</option></select></label>
+<label for="click">Click <select id="click"><option value="off">Off</option><option value="all">Every beat</option><option value="24">2 and 4</option></select></label>
+<label for="vol">Click volume <input id="vol" type="range" min="0" max="1" step="0.05" value="0.5"></label></div>
 <div class="pos"><span id="where">Bar 1, beat 1</span><input id="seek" type="range" min="0" max="21.33" step="0.01" value="0" aria-label="Position"></div>
 <p id="msg" role="status">Click a bar in the music to start from there.</p>
 <style>
@@ -2279,14 +2283,25 @@ function build(v){if(v.built||!v.root.clientWidth)return;v.built=true;
  v.cols=EX.cols.map(c=>{let a=1e9,z=0;for(const i of c.ids){const g=v.note(i);if(!g)continue;const b=box(g.querySelector('.notehead')||g);a=Math.min(a,b.x);z=Math.max(z,b.x+b.width)}const B=bars[c.bar];return{x:a-90,w:z-a+180,y:B.y,h:B.h}});
  v.last=-1;mark()}
 /* audio: both hands are always started together from the same clock */
-let ctx,gain={},bufs={},segs=[],playing=false,pos=0,rate=1,job=0,shown='';
+let counting=0,ctx,gain={},bufs={},segs=[],playing=false,pos=0,rate=1,job=0,shown='';
 const on={LH:true,RH:true};
 async function load(sp){if(bufs[sp])return bufs[sp];const b=await Promise.all(['lh','rh'].map(async h=>{const s=atob(AUDIO[`${h}-${sp}`]),u=new Uint8Array(s.length);for(let i=0;i<s.length;i++)u[i]=s.charCodeAt(i);return ctx.decodeAudioData(u.buffer)}));
  return bufs[sp]=b}
 function audio(){if(ctx)return;try{if(navigator.audioSession)navigator.audioSession.type='playback'}catch{}
- ctx=new(window.AudioContext||window.webkitAudioContext)();for(const h of['LH','RH']){gain[h]=ctx.createGain();gain[h].gain.value=on[h]?1:0;gain[h].connect(ctx.destination)}}
+ ctx=new(window.AudioContext||window.webkitAudioContext)();for(const h of['LH','RH']){gain[h]=ctx.createGain();gain[h].gain.value=on[h]?1:0;gain[h].connect(ctx.destination)}
+ gain.vol=ctx.createGain();gain.vol.gain.value=+$('vol').value;gain.vol.connect(ctx.destination);
+ for(const k of['odd','even','count']){gain[k]=ctx.createGain();gain[k].connect(gain.vol)}clicks();
+ // a short woodblock-like tick; the higher one marks beat 1
+ for(const[k,f]of[['hi',2000],['lo',1400]]){const n=Math.round(ctx.sampleRate*.06),b=ctx.createBuffer(1,n,ctx.sampleRate),d=b.getChannelData(0);for(let i=0;i<n;i++){const t=i/ctx.sampleRate;d[i]=Math.sin(2*Math.PI*f*t)*Math.exp(-t*90)*Math.min(1,t*2000)}tickBuf[k]=b}}
+const tickBuf={},BEAT=EX.bar/4;
+function clicks(){if(!ctx)return;const v=$('click').value;gain.odd.gain.value=v=='all'?1:0;gain.even.gain.value=v=='off'?0:1}
+function tock(seg,t,first,out){const s=ctx.createBufferSource();s.buffer=tickBuf[first?'hi':'lo'];s.connect(gain[out]);s.start(t);seg.src.push(s)}
 const range=()=>{const a=+$('from').value-1,b=+$('to').value;return[a*EX.bar,b*EX.bar]},looping=()=>$('loop').getAttribute('aria-pressed')=='true';
-function sched(t0,a,b,B){const seg={t0,a,b,end:t0+(b-a)/rate,src:[]};
+// count: put one bar of clicks in front; the music then starts one bar later
+function sched(t0,a,b,B,count){const c0=t0;if(count)t0+=EX.bar/rate;const seg={t0,a,b,end:t0+(b-a)/rate,src:[],count};
+ const at=s=>t0+(s-a)/rate;
+ if(count){const d=Math.round(a/EX.bar)*EX.bar;for(let k=0;k<4;k++)tock(seg,at(d-(4-k)*BEAT),k==0,'count')}
+ for(let n=Math.ceil(a/BEAT-.001);n*BEAT<Math.min(b,LEN)-.001;n++)tock(seg,Math.max(c0,at(n*BEAT)),n%4==0,n%2?'even':'odd');
  ['LH','RH'].forEach((h,i)=>{const s=ctx.createBufferSource(),g=ctx.createGain(),buf=B[i];s.buffer=buf;
   // some browsers keep the mp3 encoder's short lead-in; skip it when present
   const pad=buf.duration-EX.end/rate>.02?1105/44100:0,off=pad+a/rate;
@@ -2294,20 +2309,20 @@ function sched(t0,a,b,B){const seg={t0,a,b,end:t0+(b-a)/rate,src:[]};
   g.gain.setValueAtTime(0,t0);g.gain.linearRampToValueAtTime(1,t0+.006);g.gain.setValueAtTime(1,Math.max(t0+.007,seg.end-.012));g.gain.linearRampToValueAtTime(0,seg.end);
   s.start(st,Math.max(0,off));s.stop(seg.end+.02);seg.src.push(s)});segs.push(seg)}
 function halt(){segs.forEach(s=>s.src.forEach(x=>{try{x.stop()}catch{}}));segs=[]}
-function now(){if(!playing||!segs.length)return pos;const t=ctx.currentTime-(ctx.outputLatency||ctx.baseLatency||0);while(segs.length>1&&t>=segs[1].t0)segs.shift();const s=segs[0];return Math.min(s.b,s.a+Math.max(0,t-s.t0)*rate)}
-async function start(){audio();const id=++job;ctx.resume();let B;
+function now(){if(!playing||!segs.length)return pos;const t=ctx.currentTime-(ctx.outputLatency||ctx.baseLatency||0);while(segs.length>1&&t>=segs[0].end)segs.shift();const s=segs[0];counting=0;if(s.count&&t<s.t0+LEAD/rate){counting=Math.max(1,Math.min(4,4-Math.floor((s.t0+LEAD/rate-t)*rate/BEAT)));return s.a+LEAD+.04}return Math.min(s.b,s.a+Math.max(0,t-s.t0)*rate)}
+async function start(count){audio();const id=++job;ctx.resume();let B;
  const sp=$('speed').value;if(!bufs[sp])$('msg').textContent='Loading '+sp+'% audio…';
  try{B=await load(sp)}catch(e){if(id==job){playing=false;ui();$('msg').textContent='The audio could not load. Check your connection and press Play again.'}return}
  if(id!=job)return;$('msg').textContent='Click a bar in the music to start from there.';
- halt();rate=sp/100;let a=pos,b=EX.end;const[x,y]=range();
+ halt();rate=sp/100;let a=pos,b=EX.end;count=count&&$('count').value!='off';if(count)a=Math.floor((a+.04)/EX.bar)*EX.bar;const[x,y]=range();
  if(looping()){if(a<x-LEAD-.01||a>=y-LEAD)a=x;b=y-LEAD}
  else if(a>=LEN)a=0;
  if(Math.abs(a/EX.bar-Math.round(a/EX.bar))<.001)a-=LEAD;   // catch notes played a hair early
- playing=true;sched(ctx.currentTime+.08,a,b,B);ui();cancelAnimationFrame(raf);tick()}
-function pause(){job++;pos=Math.max(0,now());playing=false;halt();if(pos>=LEN)pos=0;ui();mark()}
-function seek(t){const p=playing;if(p)halt();pos=t;if(p)start();else mark()}
+ playing=true;sched(ctx.currentTime+.08,a,b,B,count);ui();cancelAnimationFrame(raf);tick()}
+function pause(){job++;pos=Math.max(0,now());playing=false;counting=0;halt();if(pos>=LEN)pos=0;ui();mark()}
+function seek(t){const p=playing;if(p)halt();pos=t;if(p)start(true);else mark()}
 let raf=0;
-function feed(){if(!playing||!looping())return;const s=segs[segs.length-1];if(segs.length<3){const[x,y]=range();sched(s.end,x-LEAD,y-LEAD,bufs[$('speed').value]);}}
+function feed(){if(!playing||!looping())return;const s=segs[segs.length-1];if(segs.length<2){const[x,y]=range();sched(s.end,x-LEAD,y-LEAD,bufs[$('speed').value],$('count').value=='each')}}
 setInterval(feed,250);
 function tick(){if(!playing)return;feed();const p=now();if(!looping()&&p>=EX.end-.01){playing=false;halt();pos=0;ui();mark();return}pos=p;mark();raf=requestAnimationFrame(tick)}
 /* display */
@@ -2320,7 +2335,7 @@ function mark(){const p=pos,e=.012;
   for(const[h,i]of[['LH','lhn'],['RH','rhn']])$(i).textContent=act.filter(n=>n.h==h).sort((a,b)=>a.m-b.m).map(n=>n.name).join('  ')||'–'}
  let ch=EX.chords[0];for(const c of EX.chords)if(c.t<=p+e)ch=c;$('chord').textContent=ch.n;
  let i=0;EX.cols.forEach((c,j)=>{if(c.t<=p+e)i=j});
- const q=Math.min(LEN-.001,Math.max(0,p+.001));$('where').textContent=`Bar ${Math.floor(q/EX.bar)+1}, beat ${Math.floor(q%EX.bar/(EX.bar/4))+1}`;
+ const q=Math.min(LEN-.001,Math.max(0,p+.001));$('where').textContent=playing&&counting?`Count: ${counting}`:`Bar ${Math.floor(q/EX.bar)+1}, beat ${Math.floor(q%EX.bar/(EX.bar/4))+1}`;
  if(document.activeElement!=$('seek')||playing)$('seek').value=Math.max(0,Math.min(LEN,p));
  const lp=looping(),[x,y]=range();
  for(const v of views){if(!v.built)continue;
@@ -2330,7 +2345,9 @@ function mark(){const p=pos,e=.012;
   v.hit.forEach((r,j)=>r.classList.toggle('in',lp&&j*EX.bar>=x-.01&&j*EX.bar<y-.01))}}
 /* controls */
 for(let i=1;i<=EX.bars;i++){$('from').add(new Option(i,i));$('to').add(new Option(i,i))}$('to').value=EX.bars>1?2:1;
-$('play').onclick=()=>playing?pause():start();
+$('play').onclick=()=>playing?pause():start(true);
+$('click').onchange=clicks;$('vol').oninput=()=>{if(ctx)gain.vol.gain.value=+$('vol').value};
+$('count').onchange=()=>{if(playing&&looping())while(segs.length>1)segs.pop().src.forEach(x=>{try{x.stop()}catch{}})};
 $('back').onclick=()=>seek(looping()?range()[0]:0);
 $('seek').oninput=e=>seek(+e.target.value);
 $('speed').onchange=()=>{if(playing){pos=Math.max(0,now());start()}};
